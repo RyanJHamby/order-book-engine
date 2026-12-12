@@ -27,7 +27,7 @@ Benchmarked with 1,000,000 orders (alternating buy/sell, random prices, real mat
 | P99.9 latency | 4.7–5.2 us | 3.09–3.23 us |
 | Pipeline throughput | 2.5–2.7M orders/sec | 1.42–1.80M orders/sec |
 
-Apple Silicon numbers come from an interactive local dev machine — not a
+Apple Silicon numbers come from an interactive local dev machine, not a
 representative, isolated benchmark environment (no CPU pinning, no turbo/governor
 control, shared with everything else running on the laptop). They're useful as a
 sanity check while iterating, but the **EC2 numbers are the ones that should be
@@ -37,12 +37,12 @@ turbo boost, and sets the CPU governor to `performance` for reproducibility, non
 of which is possible or meaningful on a laptop. EC2 latency percentiles are
 consistently *better* than the Apple Silicon numbers (tighter isolation wins out
 despite lower single-core clock), but EC2 throughput is consistently *lower*
-(1.4–1.8M vs 2.5–2.7M orders/sec) — a `c6i.large` has only 2 vCPUs, and the flame
+(1.4–1.8M vs 2.5–2.7M orders/sec): a `c6i.large` has only 2 vCPUs, and the flame
 graph below points at real time in `std::map`'s red-black tree rebalancing inside
 `OrderBook::add_order`, not scheduler noise. Ranges reflect 3 separate on-demand
 runs (`benchmark_results_*.txt` in the S3 bucket), not a single sample.
 
-`perf stat` hardware counters report `<not supported>` on this instance — a
+`perf stat` hardware counters report `<not supported>` on this instance, a
 known limitation of `c6i.large`'s virtualization layer not exposing PMU
 counters to the guest, not a script bug.
 
@@ -53,7 +53,7 @@ actually faster than the obvious alternative. `latency_benchmark`'s third
 section re-runs the identical producer/consumer pipeline (same pool, same
 `OrderBook`, same order generation) with only the queue swapped for
 `std::mutex` + `std::queue` + `std::condition_variable`, and reports a real
-measured speedup instead of an assumed one — same discipline as the
+measured speedup instead of an assumed one, same discipline as the
 baseline/optimized comparisons in `measured-speedup-harness`.
 
 | | Apple Silicon (local, informal) | EC2 `c6i.large` (2 vCPU, 2 runs) |
@@ -62,39 +62,39 @@ baseline/optimized comparisons in `measured-speedup-harness`.
 | mutex+queue | 2.17M orders/sec | 2.31–2.66M orders/sec |
 | Speedup | **1.04x** | **0.56–0.59x** |
 
-**The lock-free queue is faster on the laptop and *slower* on EC2 —
+**The lock-free queue is faster on the laptop and *slower* on EC2,
 confirmed across 2 separate runs, not noise.** This isn't the result the
 project's own framing assumed going in, and it's reported as measured
 rather than smoothed over. Root cause, and it's more specific than "only 2
 vCPUs": `cloud_init.sh` runs the benchmark under `taskset -c 1`, which pins
-the *whole process* — both the producer and matching threads — to a
+the *whole process* (both the producer and matching threads) to a
 single core. They don't get one core each; they share one core via OS
 time-slicing. The SPSC queue's `push`/`pop` spin (`while (!queue.push(...))
 std::this_thread::yield();`) is a bet that there's an idle core to burn
-while waiting. On the 10+-core Apple Silicon laptop that bet is free — an
+while waiting. On the 10+-core Apple Silicon laptop that bet is free: an
 idle core is always available. Confined to a single shared core, a
 spinning thread is actively stealing the *other* thread's only chance to
 run, while `std::condition_variable`'s blocking wait immediately hands
 that core back to the scheduler. `OrderBook::add_order`'s `std::map`
 rebalancing (the flame graph's dominant cost) still dominates *both*
-configurations' absolute throughput — the queue choice is a real but
+configurations' absolute throughput; the queue choice is a real but
 secondary effect, visible only once you actually measure it instead of
 assuming a lock-free design is strictly better.
 
 Since the hypothesis is specifically about single-core sharing, not just
 core *count*, `cloud_init.sh` also runs the same benchmark under `taskset
--c 0,1` — both vCPUs, so the two threads can actually run in parallel
-instead of time-slicing one core — and reports both configurations
+-c 0,1` (both vCPUs, so the two threads can actually run in parallel
+instead of time-slicing one core) and reports both configurations
 side by side:
 
 | | `taskset -c 1` (single core, current default) | `taskset -c 0,1` (dual core) |
 |---|---|---|
-| Lock-free SPSC | 1.36–1.48M orders/sec | *pending — re-run `scripts/run_benchmark.sh`* |
+| Lock-free SPSC | 1.36–1.48M orders/sec | *pending: re-run `scripts/run_benchmark.sh`* |
 | mutex+queue | 2.31–2.66M orders/sec | *pending* |
 | Speedup | 0.56–0.59x | *pending* |
 
 The lock-free queue's proven value here is data-race freedom under
-contention (TSan — see above), not raw throughput on a single shared core;
+contention (TSan; see above), not raw throughput on a single shared core;
 if the dual-core hypothesis holds, real thread parallelism should close or
 reverse this gap.
 
@@ -112,20 +112,20 @@ Producer Thread                    Matching Thread
 
 The system mirrors a real exchange pipeline:
 
-1. **Order ingestion** — Producer threads allocate orders from per-thread slab pools (zero contention, stable pointers) and push them into SPSC lock-free queues.
-2. **Matching engine** — A single dedicated thread pops orders from the queue and feeds them to the `OrderBook`. Matching happens inline on `add_order()`: incoming orders cross against resting price levels until filled. No batch step, no locks in the hot path.
-3. **Fill reporting** — Each match generates a `Fill` record with buyer/seller IDs, execution price, and quantity.
+1. **Order ingestion**: Producer threads allocate orders from per-thread slab pools (zero contention, stable pointers) and push them into SPSC lock-free queues.
+2. **Matching engine**: A single dedicated thread pops orders from the queue and feeds them to the `OrderBook`. Matching happens inline on `add_order()`: incoming orders cross against resting price levels until filled. No batch step, no locks in the hot path.
+3. **Fill reporting**: Each match generates a `Fill` record with buyer/seller IDs, execution price, and quantity.
 
 ### Why single-threaded matching?
 
-Lock-free queues eliminate mutex contention at the ingestion boundary. The matching engine itself is single-threaded by design — this avoids synchronization overhead in the critical path and is the standard architecture used by production exchanges (CME Globex, NASDAQ ITCH).
+Lock-free queues eliminate mutex contention at the ingestion boundary. The matching engine itself is single-threaded by design. This avoids synchronization overhead in the critical path and is the standard architecture used by production exchanges (CME Globex, NASDAQ ITCH).
 
 ## Key Components
 
 ### Matching Engine (`orderbook.hpp`, `orderbook.cpp`)
 
 - **Continuous matching**: Orders match inline in `add_order()`. An aggressive buy sweeps through ask levels lowest-first; an aggressive sell sweeps through bid levels highest-first.
-- **Price-time priority**: `std::map<double, std::deque<Order>>` — orders at the same price level are filled FIFO.
+- **Price-time priority**: `std::map<double, std::deque<Order>>`; orders at the same price level are filled FIFO.
 - **Partial fills**: Incoming order quantity is decremented against each resting order. Unfilled remainder rests on the book.
 - **Order cancellation**: `cancel_order(id)` with O(1) lookup via `unordered_map` index, then removal from the price-level deque.
 
@@ -139,7 +139,7 @@ Lock-free queues eliminate mutex contention at the ingestion boundary. The match
 ### Thread-Local Memory Pool (`memory_pool.hpp`)
 
 - Slab-based allocator: `malloc`s fixed-size slabs of objects. When a slab is exhausted, a new one is allocated. Existing pointers remain valid (no vector-style invalidation).
-- `get_thread_local_pool<T>()` returns a `thread_local` instance — each thread gets its own pool with zero contention.
+- `get_thread_local_pool<T>()` returns a `thread_local` instance; each thread gets its own pool with zero contention.
 - O(1) bump-pointer allocation within a slab.
 
 ### Compiler Flags
@@ -156,7 +156,7 @@ Lock-free queues eliminate mutex contention at the ingestion boundary. The match
 
 **Prerequisites:** C++20 compiler, CMake 3.20+, Google Test
 
-All commands below are run from `orderbook-engine/` — `cd` there first and
+All commands below are run from `orderbook-engine/`; `cd` there first and
 stay there for the rest of this README.
 
 ```bash
@@ -188,7 +188,7 @@ make -j$(nproc)
 | PerformanceTest | 5 | Throughput and latency thresholds |
 | EdgeCaseTest | 13 | Extreme values, zero qty, cancel semantics |
 | ConcurrencyTest | 5 | SPSC producer-consumer, multi-queue fan-in, pipeline |
-| DifferentialTest | 1 | 200 randomized seeds × 300 ops each, cross-checked against a naive O(n) reference engine — see below |
+| DifferentialTest | 1 | 200 randomized seeds × 300 ops each, cross-checked against a naive O(n) reference engine; see below |
 
 ```bash
 ./scripts/run_tests.sh
@@ -197,7 +197,7 @@ make -j$(nproc)
 ### Differential testing
 
 `DifferentialTest` cross-checks the optimized `OrderBook` against
-`NaiveOrderBook` (`tests/naive_orderbook.hpp`) — a deliberately naive,
+`NaiveOrderBook` (`tests/naive_orderbook.hpp`), a deliberately naive,
 obviously-correct O(n) reference matcher that never gets used in
 production or benchmarked. For 200 randomized seeds, 300 random add/cancel
 operations are generated per seed and applied to both engines; fills,
@@ -207,7 +207,7 @@ single operation*, not just at the end of a run.
 This catches a class of bug hand-written unit tests structurally can't:
 during development, an early version of this test used continuous
 `std::uniform_real_distribution<double>` prices, so two orders essentially
-never landed on the exact same price — same-price FIFO tie-breaking was
+never landed on the exact same price, so same-price FIFO tie-breaking was
 never actually exercised, and a deliberately-injected bug (matching
 `ask_queue.back()` instead of `.front()`) passed silently. Switching to a
 discrete 10-tick price ladder (so same-price collisions actually happen
@@ -231,7 +231,7 @@ latency benchmark through it. On macOS, Apple Clang's bundled TSan runtime
 crashes at startup on recent OS versions (dyld shared cache format changed);
 the script auto-detects and uses Homebrew LLVM (`brew install llvm`) instead
 if present. TSan throughput numbers are ~5-10x slower than native and are not
-representative — use `scripts/run_benchmark.sh` for real performance numbers.
+representative; use `scripts/run_benchmark.sh` for real performance numbers.
 
 ## EC2 Spot Benchmarking
 
@@ -260,16 +260,16 @@ Spot instances run at ~70% discount vs. on-demand. The script reports the exact 
 ### Flame graphs
 
 `perf_script_<timestamp>.txt` in the uploaded results is raw `perf script`
-output — drag it into [speedscope.app](https://www.speedscope.app/) directly
+output; drag it into [speedscope.app](https://www.speedscope.app/) directly
 (no FlameGraph.pl / SVG conversion step needed; speedscope's linux-perf
 importer reads it as-is). This only works from the EC2 run: `perf` is
-Linux-only, and macOS has no equivalent that produces this format — flame
+Linux-only, and macOS has no equivalent that produces this format, so flame
 graphs for this project are EC2-only, not something to attempt locally.
 `orderbook-engine/profiles/` has a committed capture and a live
-`speedscope.app` link — see the screenshot at the top of this README.
+`speedscope.app` link; see the screenshot at the top of this README.
 
 Captured samples land inside `OrderBook::add_order` → `std::map<double,
-std::deque<Order>>::operator[]` → `_Rb_tree_insert_and_rebalance` — the
+std::deque<Order>>::operator[]` → `_Rb_tree_insert_and_rebalance`. The
 price-level map's red-black tree insertion is real, visible cost, alongside
 some `do_anonymous_page` kernel time from first-touch page faults on the
 order pool. This is why pipeline throughput (1.4–1.8M orders/sec) trails the
